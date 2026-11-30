@@ -97,6 +97,10 @@ module dshr_strdata_mod
      type(io_desc_t)                     :: stream_pio_iodesc               ! stream pio descriptor
      logical                             :: stream_pio_iodesc_set =.false.  ! true=>pio iodesc has been set
      type(ESMF_RouteHandle)              :: routehandle                     ! stream n -> model mesh mapping
+     logical                             :: routehandle_created = .false.   ! true => routehandle is usable
+     logical                             :: routehandle_isowner = .false.   ! false => shared from an earlier
+                                                                            ! stream; do not destroy via this
+                                                                            ! stream
      character(len=CL), allocatable      :: fldlist_stream(:)               ! names of stream file fields
      character(len=CL), allocatable      :: fldlist_model(:)                ! names of stream model fields
      integer                             :: stream_nlev                     ! number of vertical levels in stream
@@ -229,12 +233,16 @@ contains
     ! Initialize sdat streams
 #ifdef DISABLE_FoX
     ! Read input ESMF config file
+    call ESMF_TraceRegionEnter('strdata_readxml')
     call shr_stream_init_from_esmfconfig(streamfilename, sdat%stream, sdat%logunit, &
          sdat%pio_subsystem, sdat%io_type, sdat%io_format, rc=rc)
+    call ESMF_TraceRegionExit('strdata_readxml')
 #else
     ! Read input xml file
+    call ESMF_TraceRegionEnter('strdata_readxml')
     call shr_stream_init_from_xml(streamfilename, sdat%stream, sdat%mainproc, sdat%logunit, &
          sdat%pio_subsystem, sdat%io_type, sdat%io_format, trim(compname), rc=rc)
+    call ESMF_TraceRegionExit('strdata_readxml')
 #endif
 
     ! Allocate pstrm array
@@ -248,11 +256,15 @@ contains
 
     ! Initialize sdat model domain
     sdat%model_mesh = model_mesh
+    call ESMF_TraceRegionEnter('strdata_modeldomain')
     call shr_strdata_init_model_domain(sdat, rc=rc)
+    call ESMF_TraceRegionExit('strdata_modeldomain')
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
     ! Now finish initializing sdat
+    call ESMF_TraceRegionEnter('strdata_streamloop')
     call shr_strdata_init(sdat, clock, rc=rc)
+    call ESMF_TraceRegionExit('strdata_streamloop')
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   end subroutine shr_strdata_init_from_config
@@ -469,6 +481,8 @@ contains
     type(ESMF_VM)                :: vm
     integer                      :: nvars
     integer                      :: i, stream_nlev, index, istat
+    integer                      :: ns_rh, i_rh     ! route handle reuse: match index, scan index
+    character(len=CX)            :: filename_cmp    ! mesh file of the stream being compared against
     character(len=CL)            :: stream_vector_names
     character(len=CL)            :: mapfile
     character(len=*), parameter  :: subname='(shr_sdat_init)'
@@ -502,7 +516,12 @@ contains
 
        ! We do not yet have mask information, but we are required to set it here and change it later.
        if (filename /= 'none') then
+          ! Timed per stream: several streams commonly name the SAME mesh file, and this
+          ! call has no cache, so Count here is the number of streams, not the number of
+          ! distinct meshes.
+          call ESMF_TraceRegionEnter('strdata_streammesh')
           stream_mesh = ESMF_MeshCreate(trim(filename), fileformat=ESMF_FILEFORMAT_ESMFMESH, rc=rc)
+          call ESMF_TraceRegionExit('strdata_streammesh')
           if (ChkErr(rc,__LINE__,u_FILE_u)) return
        endif
 
@@ -530,6 +549,7 @@ contains
        call shr_stream_getStreamFieldList(sdat%stream(ns), sdat%pstrm(ns)%fldlist_stream)
 
        ! Create field bundles on model mesh
+       call ESMF_TraceRegionEnter('strdata_fldbun')
        if (sdat%stream(ns)%readmode=='single') then
           sdat%pstrm(ns)%stream_lb = 1
           sdat%pstrm(ns)%stream_ub = 2
@@ -605,6 +625,8 @@ contains
           end if
        endif
 
+       call ESMF_TraceRegionExit('strdata_fldbun')
+
        ! ------------------------------------
        ! Create the sdat route handles for mapping the stream -> model
        ! ------------------------------------
@@ -633,10 +655,53 @@ contains
        call dshr_fldbun_getFieldN(sdat%pstrm(ns)%fldbun_data(index), 1, lfield_dst, rc=rc)
        if (chkerr(rc,__LINE__,u_FILE_u)) return
 
+       ! Timed per stream. Several streams commonly share one stream mesh, one model mesh
+       ! and one mapalgo, and there is no cache, so Count here is the number of streams
+       ! rather than the number of distinct route handles actually needed.
+       call ESMF_TraceRegionEnter('strdata_regridstore')
        if (.not.  ESMF_MeshIsCreated(stream_mesh)) then
           sdat%stream(ns)%mapalgo = 'none'
        else
-          if (trim(sdat%stream(ns)%mapalgo) == "bilinear") then
+          ! Reuse an identical route handle from an earlier stream rather than building
+          ! another one. ESMF_FieldRegridStore generates interpolation weights, and for a
+          ! large model mesh that dominates data model initialisation; configurations
+          ! whose streams share a source mesh and a mapalgo pay for it once per stream.
+          !
+          ! A route handle depends on the source geometry, the destination geometry and
+          ! the regrid options, not on the particular fields handed to the store call, so
+          ! it is valid for any later ESMF_FieldRegrid between fields of the same geometry.
+          ! This routine already relies on that: the handle built below from field_stream
+          ! is used with field_stream_vector, which carries an extra ungridded dimension.
+          !
+          ! The destination is sdat%model_mesh and the search is confined to this sdat, so
+          ! the destination geometry and the VM are the same by construction. What must
+          ! match is the source mesh file, the number of stream levels (it decides whether
+          ! field_stream carries an ungridded dimension), the mapalgo string (which also
+          ! carries the weight file path in the mapfile: case) and both mask values.
+          ns_rh = 0
+          do i_rh = 1, ns-1
+             if (.not. sdat%pstrm(i_rh)%routehandle_created)                      cycle
+             if (sdat%pstrm(i_rh)%stream_nlev /= stream_nlev)                     cycle
+             if (trim(sdat%stream(i_rh)%mapalgo) /= trim(sdat%stream(ns)%mapalgo)) cycle
+             if (sdat%stream(i_rh)%src_mask_val /= sdat%stream(ns)%src_mask_val)  cycle
+             if (sdat%stream(i_rh)%dst_mask_val /= sdat%stream(ns)%dst_mask_val)  cycle
+             call shr_stream_getMeshFileName(sdat%stream(i_rh), filename_cmp)
+             if (trim(filename_cmp) /= trim(filename))                            cycle
+             ns_rh = i_rh
+             exit
+          end do
+
+          if (ns_rh > 0) then
+             sdat%pstrm(ns)%routehandle         = sdat%pstrm(ns_rh)%routehandle
+             sdat%pstrm(ns)%routehandle_created = .true.
+             sdat%pstrm(ns)%routehandle_isowner = .false.
+             if (sdat%mainproc) then
+                write(sdat%logunit,'(a,i0,a,i0,4a)') subname//' stream ',ns, &
+                     ' reuses the route handle built for stream ',ns_rh, &
+                     ', mapalgo ',trim(sdat%stream(ns)%mapalgo), &
+                     ', mesh ',trim(filename)
+             end if
+          else if (trim(sdat%stream(ns)%mapalgo) == "bilinear") then
              call ESMF_FieldRegridStore(sdat%pstrm(ns)%field_stream, lfield_dst, &
                   routehandle=sdat%pstrm(ns)%routehandle, &
                   regridmethod=ESMF_REGRIDMETHOD_BILINEAR,  &
@@ -700,7 +765,17 @@ contains
              call shr_log_error('ERROR: map algo '//trim(sdat%stream(ns)%mapalgo)//' is not supported', rc=rc)
              return
           end if
+          if (ns_rh == 0 .and. trim(sdat%stream(ns)%mapalgo) /= 'none') then
+             sdat%pstrm(ns)%routehandle_created = .true.
+             sdat%pstrm(ns)%routehandle_isowner = .true.
+             if (sdat%mainproc) then
+                write(sdat%logunit,'(a,i0,4a)') subname//' stream ',ns, &
+                     ' built a route handle, mapalgo ',trim(sdat%stream(ns)%mapalgo), &
+                     ', mesh ',trim(filename)
+             end if
+          end if
        end if
+       call ESMF_TraceRegionExit('strdata_regridstore')
 
     end do loop_over_streams1 ! end of loop over streams
 
