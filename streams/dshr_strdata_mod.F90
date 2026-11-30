@@ -624,7 +624,6 @@ contains
                   meshloc=ESMF_MESHLOC_ELEMENT, rc=rc)
           end if
        endif
-
        call ESMF_TraceRegionExit('strdata_fldbun')
 
        ! ------------------------------------
@@ -655,29 +654,14 @@ contains
        call dshr_fldbun_getFieldN(sdat%pstrm(ns)%fldbun_data(index), 1, lfield_dst, rc=rc)
        if (chkerr(rc,__LINE__,u_FILE_u)) return
 
-       ! Timed per stream. Several streams commonly share one stream mesh, one model mesh
-       ! and one mapalgo, and there is no cache, so Count here is the number of streams
-       ! rather than the number of distinct route handles actually needed.
+       ! This region is entered for every stream, including cache hits.
+       ! Count is the number of streams processed, rather than the number
+       ! of distinct route handles actually needed.
        call ESMF_TraceRegionEnter('strdata_regridstore')
        if (.not.  ESMF_MeshIsCreated(stream_mesh)) then
           sdat%stream(ns)%mapalgo = 'none'
        else
-          ! Reuse an identical route handle from an earlier stream rather than building
-          ! another one. ESMF_FieldRegridStore generates interpolation weights, and for a
-          ! large model mesh that dominates data model initialisation; configurations
-          ! whose streams share a source mesh and a mapalgo pay for it once per stream.
-          !
-          ! A route handle depends on the source geometry, the destination geometry and
-          ! the regrid options, not on the particular fields handed to the store call, so
-          ! it is valid for any later ESMF_FieldRegrid between fields of the same geometry.
-          ! This routine already relies on that: the handle built below from field_stream
-          ! is used with field_stream_vector, which carries an extra ungridded dimension.
-          !
-          ! The destination is sdat%model_mesh and the search is confined to this sdat, so
-          ! the destination geometry and the VM are the same by construction. What must
-          ! match is the source mesh file, the number of stream levels (it decides whether
-          ! field_stream carries an ungridded dimension), the mapalgo string (which also
-          ! carries the weight file path in the mapfile: case) and both mask values.
+          ! Reuse an identical route handle from an earlier stream if possible
           ns_rh = 0
           do i_rh = 1, ns-1
              if (.not. sdat%pstrm(i_rh)%routehandle_created)                      cycle
